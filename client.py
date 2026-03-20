@@ -4,7 +4,11 @@ import torch.optim as optim
 from torch.utils.data import DataLoader, Subset
 import numpy as np
 from copy import deepcopy
-
+from malicious_score import (
+    flatten_weights,
+    compute_malicious_scores,
+    update_attacker_history
+)
 
 # =========================
 # Local Client
@@ -152,29 +156,25 @@ class ClientManager:
 # Train selected clients
 # =========================
 
-    def train_clients(self, global_weights):
+    def train_clients(self, global_weights, round_idx):
 
-        # broadcast
+        # broadcast global model
         for client in self.clients:
             client.set_global_weights(global_weights)
 
-        # ===== Step 2 =====
-        state = None  # sẽ build từ DRL sau
+        # ===== Step 2: DQN chọn client =====
+        state = None
         selected_ids = self.select_clients(state)
 
         selected_clients = [self.clients[i] for i in selected_ids]
 
         local_updates = []
-        flattened_weights = []
+        weights_list = []
 
-        # ===== Step 3 =====
+        # ===== Step 3: Train local =====
         for client in selected_clients:
 
             w = client.train()
-
-            flat = client.flatten_weights(w)
-
-            flattened_weights.append(flat)
 
             local_updates.append({
                 "client": client,
@@ -182,21 +182,24 @@ class ClientManager:
                 "data_size": len(client.dataset)
             })
 
-        # ===== Step 4: Malicious score =====
-        md_scores = compute_mahalanobis(flattened_weights)
+            weights_list.append(flatten_weights(w))
 
-        for i, update in enumerate(local_updates):
+        # ===== Step 4: Malicious score (CHÍNH LÀ ĐOẠN CỦA BẠN) =====
 
-            client = update["client"]
+        malicious_scores, md_scores, att_ip = compute_malicious_scores(
+            weights_list,
+            self.client_history,
+            round_idx
+        )
 
-            # Attacker probability coefficient
-            if md_scores[i] > np.mean(md_scores):
-                client.attacker_count += 1
+        # update history
+        self.client_history = update_attacker_history(
+            md_scores,
+            self.client_history
+        )
 
-            att_ip = 1 + client.attacker_count / (1 + len(local_updates))
-
-            malicious_score = att_ip * md_scores[i]
-
-            update["malicious_score"] = malicious_score
+        # gán vào update
+        for i in range(len(local_updates)):
+            local_updates[i]["malicious_score"] = malicious_scores[i]
 
         return local_updates
