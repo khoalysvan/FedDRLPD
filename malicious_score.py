@@ -48,25 +48,51 @@ def mahalanobis_distance(w, mu, cov_inv):
     return np.sqrt(diff.T @ cov_inv @ diff)
 
 
+def diagonal_mahalanobis_distance(w, mu, var, eps=1e-8):
+
+    diff = w - mu
+    # Mahalanobis với hiệp phương sai đường chéo: sqrt(sum((diff^2)/(var+eps)))
+    return np.sqrt(np.sum((diff * diff) / (var + eps)))
+
+
 # =========================
 # Compute all MD scores
 # =========================
 
 def compute_md_scores(weights_list):
 
-    W = np.array(weights_list)
+    if len(weights_list) == 0:
+        return np.array([], dtype=np.float32)
+
+    W = np.array(weights_list, dtype=np.float32)
+
+    if W.ndim != 2:
+        raise ValueError("weights_list must be a 2D array-like [num_clients, num_features].")
+
+    n_samples, n_features = W.shape
 
     mu = compute_mean(W)
-    cov = compute_covariance(W, mu)
-    cov_inv = np.linalg.inv(cov)
+
+    # Full covariance có độ phức tạp O(d^2); chỉ dùng khi d nhỏ.
+    use_full_cov = n_features <= 2048 and n_features <= max(64, 4 * n_samples)
 
     md_scores = []
 
-    for w in W:
-        md = mahalanobis_distance(w, mu, cov_inv)
-        md_scores.append(md)
+    if use_full_cov:
+        cov = compute_covariance(W, mu)
+        cov_inv = np.linalg.inv(cov)
 
-    return np.array(md_scores)
+        for w in W:
+            md = mahalanobis_distance(w, mu, cov_inv)
+            md_scores.append(md)
+    else:
+        # Ổn định bộ nhớ cho vector update rất lớn.
+        var = np.var(W, axis=0, dtype=np.float32)
+        for w in W:
+            md = diagonal_mahalanobis_distance(w, mu, var)
+            md_scores.append(md)
+
+    return np.array(md_scores, dtype=np.float32)
 
 
 # =========================

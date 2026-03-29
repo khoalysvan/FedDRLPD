@@ -1,22 +1,29 @@
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import DataLoader, Subset
+from torch.utils.data import DataLoader
 import numpy as np
 from copy import deepcopy
+
 from malicious_score import (
     flatten_weights,
     compute_malicious_scores,
     update_attacker_history
 )
 
+
 # =========================
-# Local Client
+# NORMAL CLIENT
 # =========================
 
 class Client:
 
-    def __init__(self, client_id, dataset, model, device="cuda"):
+    def __init__(self,
+                 client_id,
+                 dataset,
+                 model,
+                 device="cuda",
+                 batch_size=32):
 
         self.client_id = client_id
         self.dataset = dataset
@@ -27,34 +34,31 @@ class Client:
         self.criterion = nn.CrossEntropyLoss()
         self.optimizer = optim.SGD(self.model.parameters(), lr=0.01)
 
-        self.data_loader = DataLoader(dataset, batch_size=32, shuffle=True)
+        self.data_loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
 
-        self.prev_weights = None  # θ_i^(t-1)
-        self.attacker_count = 0   # P(ui)
-        
+        # tiện cho mô phỏng/đánh giá detection
+        self.is_malicious = False
+
 
 # =========================
-# Receive global model
+# SET GLOBAL MODEL
 # =========================
 
     def set_global_weights(self, global_weights):
-
         self.model.load_state_dict(global_weights)
 
 
 # =========================
-# Train local model
+# TRAIN (BENIGN)
 # =========================
 
     def train(self, epochs=1):
 
         self.model.train()
 
-        # lưu θ_i^(t-1)
         prev_state = deepcopy(self.model.state_dict())
 
         for _ in range(epochs):
-
             for images, labels in self.data_loader:
 
                 images = images.to(self.device)
@@ -67,64 +71,114 @@ class Client:
                 loss.backward()
                 self.optimizer.step()
 
-        # θ_i^t
         new_state = self.model.state_dict()
 
-        # w_i^t = θ_i^t - θ_i^(t-1)
+        # trả về delta update
         weight_update = {}
-
         for key in new_state.keys():
             weight_update[key] = new_state[key] - prev_state[key]
-
-        self.prev_weights = prev_state
 
         return weight_update
 
 
 # =========================
-# Flatten weights (for MD)
+# MALICIOUS CLIENT
 # =========================
 
-    def flatten_weights(self, weight_dict):
+class MaliciousClient(Client):
 
-        return torch.cat([
-            v.view(-1) for v in weight_dict.values()
-        ]).detach().cpu().numpy()
+    def __init__(self,
+                 client_id,
+                 dataset,
+                 model,
+                 attack_type="label_flipping",
+                 device="cuda",
+                 batch_size=32):
 
-
-# =========================
-# Mahalanobis Distance
-# =========================
-
-def compute_mahalanobis(weights_list):
-
-    """
-    weights_list: list of flattened weight vectors
-    """
-
-    W = np.stack(weights_list)
-
-    mu = np.mean(W, axis=0)
-
-    cov = np.cov(W, rowvar=False)
-
-    # tránh singular matrix
-    cov += np.eye(cov.shape[0]) * 1e-6
-
-    inv_cov = np.linalg.inv(cov)
-
-    distances = []
-
-    for w in W:
-        diff = w - mu
-        md = np.sqrt(diff.T @ inv_cov @ diff)
-        distances.append(md)
-
-    return distances
+        super().__init__(client_id, dataset, model, device, batch_size=batch_size)
+        self.attack_type = attack_type
+        self.is_malicious = True
 
 
 # =========================
-# Client Manager (quan trọng)
+# ATTACK LOGIC
+# =========================
+
+    def manipulate_data(self, images, labels):
+
+        if self.attack_type == "label_flipping":
+            labels = (labels + 1) % 10
+
+        elif self.attack_type == "backdoor":
+            images = self.add_trigger(images)
+            labels[:] = 0  # target label
+
+        return images, labels
+
+
+    def add_trigger(self, images):
+        images = images.clone()
+        images[:, :, -3:, -3:] = 1.0
+        return images
+
+
+# =========================
+# OVERRIDE TRAIN
+# =========================
+
+    def train(self, epochs=1):
+
+        self.model.train()
+
+        prev_state = deepcopy(self.model.state_dict())
+
+        for _ in range(epochs):
+            for images, labels in self.data_loader:
+
+                images = images.to(self.device)
+                labels = labels.to(self.device)
+
+                # APPLY ATTACK
+                images, labels = self.manipulate_data(images, labels)
+
+                outputs = self.model(images)
+                loss = self.criterion(outputs, labels)
+
+                self.optimizer.zero_grad()
+                loss.backward()
+                self.optimizer.step()
+
+        new_state = self.model.state_dict()
+
+        # trả về delta update
+        weight_update = {}
+        for key in new_state.keys():
+            weight_update[key] = new_state[key] - prev_state[key]
+
+        # Additive noise attack
+        if self.attack_type == "noise":
+            weight_update = self.add_noise(weight_update)
+
+        return weight_update
+
+
+# =========================
+# NOISE ATTACK
+# =========================
+
+    def add_noise(self, weight_update, scale=0.1):
+
+        noisy_update = {}
+
+        for k, v in weight_update.items():
+            noise = torch.randn_like(v) * scale
+            noisy_update[k] = v + noise
+
+        return noisy_update
+
+
+# =========================
+# CLIENT MANAGER
 # =========================
 
 class ClientManager:
@@ -134,72 +188,95 @@ class ClientManager:
         self.clients = clients
         self.dqn_agent = dqn_agent
 
+        # lịch sử attacker cho toàn bộ client theo global client_id
+        self.client_history = [0] * len(clients)
+
 
 # =========================
-# Step 2: DQN chọn client
+# SELECT CLIENTS (DQN)
 # =========================
 
     def select_clients(self, state):
 
         if self.dqn_agent is None:
-            # random fallback
             return np.random.choice(
                 len(self.clients),
-                size=int(len(self.clients) * 0.1),
+                size=max(1, int(len(self.clients) * 0.5)),
                 replace=False
             )
 
         return self.dqn_agent.select_action(state)
 
+# =========================
+# UTILS
+# =========================
+
+    @staticmethod
+    def delta_to_absolute(global_weights, delta_weights):
+        abs_weights = {}
+        for k in global_weights.keys():
+            abs_weights[k] = global_weights[k] + delta_weights[k]
+        return abs_weights
 
 # =========================
-# Train selected clients
+# TRAIN CLIENTS
 # =========================
 
-    def train_clients(self, global_weights, round_idx):
+    def train_clients(self, global_weights, round_idx, local_epochs=1):
 
-        # broadcast global model
+        # broadcast model
         for client in self.clients:
             client.set_global_weights(global_weights)
 
-        # ===== Step 2: DQN chọn client =====
+        # ===== Step 2 =====
         state = None
         selected_ids = self.select_clients(state)
+        selected_ids = [int(i) for i in selected_ids]
 
         selected_clients = [self.clients[i] for i in selected_ids]
 
         local_updates = []
-        weights_list = []
+        delta_weights_list = []
 
-        # ===== Step 3: Train local =====
+        # ===== Step 3 =====
         for client in selected_clients:
 
-            w = client.train()
+            delta_w = client.train(epochs=local_epochs)
+            abs_w = self.delta_to_absolute(global_weights, delta_w)
 
             local_updates.append({
+                "client_id": client.client_id,
                 "client": client,
-                "weights": w,
+                "weights": abs_w,
                 "data_size": len(client.dataset)
             })
 
-            weights_list.append(flatten_weights(w))
+            # dùng delta để tính độ lệch bất thường
+            delta_weights_list.append(flatten_weights(delta_w))
 
-        # ===== Step 4: Malicious score (CHÍNH LÀ ĐOẠN CỦA BẠN) =====
+        # ===== Step 4 (CRITICAL) =====
+        selected_history = [self.client_history[cid] for cid in selected_ids]
 
         malicious_scores, md_scores, att_ip = compute_malicious_scores(
-            weights_list,
-            self.client_history,
+            delta_weights_list,
+            selected_history,
             round_idx
         )
 
-        # update history
-        self.client_history = update_attacker_history(
+        # update history chỉ trên nhóm selected và map về global client id
+        updated_selected_history = update_attacker_history(
             md_scores,
-            self.client_history
+            selected_history
         )
+        for local_idx, cid in enumerate(selected_ids):
+            self.client_history[cid] = updated_selected_history[local_idx]
 
-        # gán vào update
         for i in range(len(local_updates)):
-            local_updates[i]["malicious_score"] = malicious_scores[i]
+            local_updates[i]["malicious_score"] = float(malicious_scores[i])
+            local_updates[i]["md_score"] = float(md_scores[i])
+            local_updates[i]["attacker_prob"] = float(att_ip[i])
 
-        return local_updates
+        return {
+            "updates": local_updates,
+            "selected_ids": selected_ids
+        }

@@ -34,19 +34,20 @@ class ReplayBuffer:
     def __init__(self, capacity=10000):
         self.buffer = deque(maxlen=capacity)
 
-    def push(self, state, action, reward, next_state):
-        self.buffer.append((state, action, reward, next_state))
+    def push(self, state, action_mask, reward, next_state, done=False):
+        self.buffer.append((state, action_mask, reward, next_state, done))
 
     def sample(self, batch_size):
         batch = random.sample(self.buffer, batch_size)
 
-        states, actions, rewards, next_states = zip(*batch)
+        states, action_masks, rewards, next_states, dones = zip(*batch)
 
         return (
             torch.FloatTensor(states),
-            torch.LongTensor(actions),
+            torch.FloatTensor(action_masks),
             torch.FloatTensor(rewards),
-            torch.FloatTensor(next_states)
+            torch.FloatTensor(next_states),
+            torch.FloatTensor(dones)
         )
 
     def __len__(self):
@@ -63,7 +64,14 @@ class DQNAgent:
                  state_dim,
                  num_clients,
                  select_ratio=0.1,
-                 device="cuda"):
+                 device="cuda",
+                 gamma=0.9,
+                 lr=1e-3,
+                 epsilon=1.0,
+                 epsilon_decay=0.995,
+                 epsilon_min=0.05,
+                 update_target_steps=10,
+                 replay_capacity=10000):
 
         self.device = device
 
@@ -71,31 +79,70 @@ class DQNAgent:
         self.action_dim = num_clients
 
         self.select_ratio = select_ratio
-        self.select_num = int(num_clients * select_ratio)
+        self.select_num = max(1, int(num_clients * select_ratio))
+        self.state_dim = state_dim
 
-        self.q_net = QNetwork(state_dim, self.action_dim).to(device)
-        self.target_net = QNetwork(state_dim, self.action_dim).to(device)
+        self.primary_q_net = QNetwork(state_dim, self.action_dim).to(device)
+        self.target_q_net = QNetwork(state_dim, self.action_dim).to(device)
+        self.target_q_net.load_state_dict(self.primary_q_net.state_dict())
 
-        self.target_net.load_state_dict(self.q_net.state_dict())
+        # Backward-compatible aliases
+        self.q_net = self.primary_q_net
+        self.target_net = self.target_q_net
 
-        self.optimizer = optim.Adam(self.q_net.parameters(), lr=1e-3)
+        self.optimizer = optim.Adam(self.primary_q_net.parameters(), lr=lr)
 
-        self.memory = ReplayBuffer()
+        self.memory = ReplayBuffer(capacity=replay_capacity)
 
-        self.gamma = 0.9
-        self.epsilon = 1.0
-        self.epsilon_decay = 0.995
-        self.epsilon_min = 0.05
+        self.gamma = gamma
+        self.epsilon = epsilon
+        self.epsilon_decay = epsilon_decay
+        self.epsilon_min = epsilon_min
 
-        self.update_target_steps = 10
+        self.update_target_steps = update_target_steps
         self.step_count = 0
+
+        self.prev_state = None
+        self.prev_action_mask = None
+
+    def _ensure_state_dim(self, state_arr):
+        if state_arr.shape[0] == self.state_dim:
+            return state_arr
+
+        if state_arr.shape[0] > self.state_dim:
+            return state_arr[:self.state_dim]
+
+        padded = np.zeros(self.state_dim, dtype=np.float32)
+        padded[:state_arr.shape[0]] = state_arr
+        return padded
+
+    def _action_to_mask(self, action):
+        mask = np.zeros(self.num_clients, dtype=np.float32)
+
+        if np.isscalar(action):
+            idx = int(action)
+            if 0 <= idx < self.num_clients:
+                mask[idx] = 1.0
+            return mask
+
+        for idx in action:
+            idx = int(idx)
+            if 0 <= idx < self.num_clients:
+                mask[idx] = 1.0
+
+        return mask
 
 
 # =========================
 # Build State S_t
 # =========================
 
-    def build_state(self, weights, data_sizes, malicious_scores, global_acc):
+    def build_state(self,
+                    weights,
+                    data_sizes,
+                    malicious_scores,
+                    global_acc,
+                    client_ids=None):
 
         """
         weights: list of flattened w_i
@@ -106,14 +153,36 @@ class DQNAgent:
 
         state = []
 
-        for i in range(len(weights)):
-            state.extend(weights[i])
-            state.append(data_sizes[i])
-            state.append(malicious_scores[i])
+        if client_ids is None:
+            client_ids = list(range(len(weights)))
 
-        state.append(global_acc)
+        client_ids = [int(cid) for cid in client_ids]
 
-        return np.array(state, dtype=np.float32)
+        if len(weights) > 0:
+            weight_dim = len(weights[0])
+        else:
+            # fallback for empty round: keep minimal representation
+            weight_dim = 1
+
+        weight_map = {cid: w for cid, w in zip(client_ids, weights)}
+        size_map = {cid: s for cid, s in zip(client_ids, data_sizes)}
+        mal_map = {cid: m for cid, m in zip(client_ids, malicious_scores)}
+
+        for cid in range(self.num_clients):
+            w = weight_map.get(cid)
+            if w is None:
+                state.extend([0.0] * weight_dim)
+                state.append(0.0)
+                state.append(0.0)
+            else:
+                state.extend(np.asarray(w, dtype=np.float32).tolist())
+                state.append(float(size_map.get(cid, 0.0)))
+                state.append(float(mal_map.get(cid, 0.0)))
+
+        state.append(float(global_acc))
+
+        state_arr = np.array(state, dtype=np.float32)
+        return self._ensure_state_dim(state_arr)
 
 
 # =========================
@@ -133,7 +202,7 @@ class DQNAgent:
             return selected
 
         with torch.no_grad():
-            q_values = self.q_net(state).cpu().numpy().flatten()
+            q_values = self.primary_q_net(state).cpu().numpy().flatten()
 
         # chọn top-P Q values
         selected = np.argsort(q_values)[-self.select_num:]
@@ -151,39 +220,56 @@ class DQNAgent:
                        global_weights,
                        global_acc,
                        prev_acc,
-                       malicious_scores):
-
-        alpha = 0.2
-        beta = 0.5
-        lam = 0.3
+                       malicious_scores,
+                       alpha=0.2,
+                       beta=0.5,
+                       lam=0.3):
 
         # ===== Utility =====
-        distance = 0
-
-        for lw, gw in zip(local_weights, global_weights):
-            distance += np.linalg.norm(lw - gw)
-
-        distance /= len(local_weights)
-
-        if global_acc > prev_acc:
-            utility = np.exp(-distance) + global_acc
+        if len(local_weights) == 0 or len(global_weights) == 0:
+            distance = 0.0
         else:
-            utility = 1 - np.exp(-distance)
+            distance = 0.0
+            for lw, gw in zip(local_weights, global_weights):
+                distance += float(np.linalg.norm(lw - gw))
 
-        # ===== Malicious penalty =====
-        penalty = np.mean([1 - np.exp(-abs(m)) for m in malicious_scores])
+            distance /= max(1, len(local_weights))
+
+        acc_delta = float(global_acc - prev_acc)
+        if global_acc > prev_acc:
+            utility = float(acc_delta + np.exp(-distance))
+        else:
+            utility = float(1.0 - np.exp(-distance))
+
+        if len(malicious_scores) == 0:
+            penalty = 0.0
+        else:
+            penalty = float(np.mean([1 - np.exp(-abs(m)) for m in malicious_scores]))
 
         reward = alpha * prev_reward + beta * utility - lam * penalty
 
-        return reward
+        return float(reward)
 
 
 # =========================
 # Store experience
 # =========================
 
-    def remember(self, state, action, reward, next_state):
-        self.memory.push(state, action, reward, next_state)
+    def remember(self, state, action, reward, next_state, done=False):
+        state_arr = self._ensure_state_dim(np.asarray(state, dtype=np.float32))
+        next_state_arr = self._ensure_state_dim(np.asarray(next_state, dtype=np.float32))
+        action_mask = self._action_to_mask(action)
+        self.memory.push(state_arr, action_mask, float(reward), next_state_arr, float(done))
+
+
+# =========================
+# Stateful transition update
+# =========================
+
+    def update_transition(self, curr_state, action, reward, next_state, done=False):
+        self.remember(curr_state, action, reward, next_state, done=done)
+        self.prev_state = np.asarray(next_state, dtype=np.float32)
+        self.prev_action_mask = self._action_to_mask(action)
 
 
 # =========================
@@ -193,28 +279,33 @@ class DQNAgent:
     def train(self, batch_size=32):
 
         if len(self.memory) < batch_size:
-            return
+            return None
 
-        states, actions, rewards, next_states = self.memory.sample(batch_size)
+        states, action_masks, rewards, next_states, dones = self.memory.sample(batch_size)
 
         states = states.to(self.device)
-        actions = actions.to(self.device)
+        action_masks = action_masks.to(self.device)
         rewards = rewards.to(self.device)
         next_states = next_states.to(self.device)
+        dones = dones.to(self.device)
 
-        # Q(s,a)
-        q_values = self.q_net(states)
+        # Q_primary(s, *)
+        q_values = self.primary_q_net(states)
 
-        # gather theo action
-        q_values = q_values.gather(1, actions.unsqueeze(1)).squeeze()
+        # Q(s, A_t): trung bình Q-value trên top-P client đã chọn
+        selected_count = torch.clamp(action_masks.sum(dim=1), min=1.0)
+        q_sa = (q_values * action_masks).sum(dim=1) / selected_count
 
-        # target
+        # target = r + gamma * max_A' Q_target(s', A')
+        # xấp xỉ bằng trung bình top-P q-values ở s'
         with torch.no_grad():
-            next_q = self.target_net(next_states).max(1)[0]
+            next_q_all = self.target_q_net(next_states)
+            topk_next_q = torch.topk(next_q_all, k=self.select_num, dim=1).values
+            next_q = topk_next_q.mean(dim=1)
 
-        target = rewards + self.gamma * next_q
+        target = rewards + (1.0 - dones) * self.gamma * next_q
 
-        loss = nn.MSELoss()(q_values, target)
+        loss = nn.MSELoss()(q_sa, target)
 
         self.optimizer.zero_grad()
         loss.backward()
@@ -228,4 +319,6 @@ class DQNAgent:
         self.step_count += 1
 
         if self.step_count % self.update_target_steps == 0:
-            self.target_net.load_state_dict(self.q_net.state_dict())
+            self.target_q_net.load_state_dict(self.primary_q_net.state_dict())
+
+        return float(loss.item())

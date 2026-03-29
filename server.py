@@ -1,9 +1,7 @@
 import torch
 import torch.nn as nn
-import torch.optim as optim
 from torch.utils.data import DataLoader
 from torchvision import datasets, transforms
-import numpy as np
 
 # =========================
 # Global Model (CNN)
@@ -74,6 +72,8 @@ class FederatedServer:
         )
 
         self.global_accuracy = 0
+        self.prev_global_accuracy = 0
+        self.last_round_info = None
 
 
 # =========================
@@ -86,21 +86,79 @@ class FederatedServer:
 
 
 # =========================
+# Parse updates from clients
+# =========================
+
+    def receive_local_updates(self, updates_pack):
+
+        """
+        Hỗ trợ 2 kiểu input:
+        1) list[dict] trực tiếp (legacy)
+        2) dict có key "updates" và metadata khác (new)
+        """
+
+        if isinstance(updates_pack, dict):
+            client_updates = updates_pack.get("updates", [])
+            selected_ids = updates_pack.get("selected_ids", [])
+        else:
+            client_updates = updates_pack
+            selected_ids = [u.get("client_id", i) for i, u in enumerate(client_updates)]
+
+        if client_updates is None:
+            client_updates = []
+
+        local_weights = []
+        local_sizes = []
+        malicious_scores = []
+        client_ids = []
+
+        for i, update in enumerate(client_updates):
+            if "weights" not in update:
+                raise KeyError("Each client update must contain 'weights'.")
+
+            data_size = int(update.get("data_size", 0))
+            if data_size < 0:
+                raise ValueError("'data_size' must be non-negative.")
+
+            local_weights.append(update["weights"])
+            local_sizes.append(data_size)
+            malicious_scores.append(float(update.get("malicious_score", 0.0)))
+            client_ids.append(int(update.get("client_id", selected_ids[i] if i < len(selected_ids) else i)))
+
+        return {
+            "client_updates": client_updates,
+            "local_weights": local_weights,
+            "local_sizes": local_sizes,
+            "malicious_scores": malicious_scores,
+            "client_ids": client_ids,
+            "selected_ids": [int(i) for i in selected_ids],
+        }
+
+
+# =========================
 # FedAvg Aggregation
 # =========================
 
     def aggregate(self, local_weights, local_data_sizes):
 
-        new_weights = {}
+        if len(local_weights) == 0:
+            raise ValueError("No local weights provided for aggregation.")
 
         total_data = sum(local_data_sizes)
+        if total_data <= 0:
+            raise ValueError("Sum of client data sizes must be > 0 for FedAvg.")
+
+        new_weights = {}
 
         for key in local_weights[0].keys():
 
-            new_weights[key] = sum(
-                local_weights[i][key] * (local_data_sizes[i] / total_data)
-                for i in range(len(local_weights))
-            )
+            weighted_sum = None
+            for i in range(len(local_weights)):
+                coeff = local_data_sizes[i] / total_data
+                term = local_weights[i][key] * coeff
+                weighted_sum = term if weighted_sum is None else (weighted_sum + term)
+
+            new_weights[key] = weighted_sum
 
         self.global_model.load_state_dict(new_weights)
 
@@ -117,6 +175,7 @@ class FederatedServer:
 
         correct = 0
         total = 0
+        total_loss = 0.0
 
         with torch.no_grad():
 
@@ -126,17 +185,50 @@ class FederatedServer:
                 labels = labels.to(self.device)
 
                 outputs = self.global_model(images)
+                loss = self.criterion(outputs, labels)
 
                 _, predicted = torch.max(outputs.data, 1)
 
                 total += labels.size(0)
                 correct += (predicted == labels).sum().item()
+                total_loss += loss.item() * labels.size(0)
 
         accuracy = correct / total
+        avg_loss = total_loss / total
 
         self.global_accuracy = accuracy
 
-        return accuracy
+        return {
+            "accuracy": accuracy,
+            "loss": avg_loss
+        }
+
+
+# =========================
+# Build DQN feedback
+# =========================
+
+    def build_dqn_feedback(self,
+                           parsed_updates,
+                           eval_result,
+                           aggregated_weights):
+
+        acc = float(eval_result["accuracy"])
+        prev_acc = float(self.prev_global_accuracy)
+
+        feedback = {
+            "round_accuracy": acc,
+            "prev_accuracy": prev_acc,
+            "accuracy_gain": acc - prev_acc,
+            "round_loss": float(eval_result["loss"]),
+            "client_ids": parsed_updates["client_ids"],
+            "selected_ids": parsed_updates["selected_ids"],
+            "data_sizes": parsed_updates["local_sizes"],
+            "malicious_scores": parsed_updates["malicious_scores"],
+            "aggregated_weights": aggregated_weights,
+        }
+
+        return feedback
 
 
 # =========================
@@ -155,23 +247,32 @@ class FederatedServer:
         ]
         """
 
-        local_weights = []
-        local_sizes = []
-
-        for update in client_updates:
-
-            local_weights.append(update["weights"])
-            local_sizes.append(update["data_size"])
+        parsed = self.receive_local_updates(client_updates)
 
         # FedAvg
-        self.aggregate(local_weights, local_sizes)
+        new_global_weights = self.aggregate(
+            parsed["local_weights"],
+            parsed["local_sizes"]
+        )
 
         # evaluate global model
-        acc = self.evaluate()
+        eval_result = self.evaluate()
+
+        dqn_feedback = self.build_dqn_feedback(
+            parsed_updates=parsed,
+            eval_result=eval_result,
+            aggregated_weights=new_global_weights
+        )
+
+        self.last_round_info = dqn_feedback
+        self.prev_global_accuracy = eval_result["accuracy"]
 
         return {
             "global_weights": self.global_model.state_dict(),
-            "accuracy": acc
+            "accuracy": eval_result["accuracy"],
+            "loss": eval_result["loss"],
+            "selected_ids": parsed["selected_ids"],
+            "dqn_feedback": dqn_feedback
         }
 
 
