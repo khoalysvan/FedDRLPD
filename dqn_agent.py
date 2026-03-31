@@ -42,12 +42,18 @@ class ReplayBuffer:
 
         states, action_masks, rewards, next_states, dones = zip(*batch)
 
+        states = np.asarray(states, dtype=np.float32)
+        action_masks = np.asarray(action_masks, dtype=np.float32)
+        rewards = np.asarray(rewards, dtype=np.float32)
+        next_states = np.asarray(next_states, dtype=np.float32)
+        dones = np.asarray(dones, dtype=np.float32)
+
         return (
-            torch.FloatTensor(states),
-            torch.FloatTensor(action_masks),
-            torch.FloatTensor(rewards),
-            torch.FloatTensor(next_states),
-            torch.FloatTensor(dones)
+            torch.from_numpy(states),
+            torch.from_numpy(action_masks),
+            torch.from_numpy(rewards),
+            torch.from_numpy(next_states),
+            torch.from_numpy(dones)
         )
 
     def __len__(self):

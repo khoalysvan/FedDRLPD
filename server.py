@@ -44,10 +44,11 @@ class CNNModel(nn.Module):
 
 class FederatedServer:
 
-    def __init__(self, num_clients=100, device="cuda"):
+    def __init__(self, num_clients=100, device="cuda", dataset_name="cifar10"):
 
         self.num_clients = num_clients
         self.device = device
+        self.dataset_name = dataset_name.lower()
 
         self.global_model = CNNModel().to(device)
 
@@ -58,12 +59,29 @@ class FederatedServer:
             transforms.ToTensor()
         ])
 
-        test_dataset = datasets.CIFAR10(
-            root="./data",
-            train=False,
-            download=True,
-            transform=transform
-        )
+        if self.dataset_name == "cifar10":
+            test_dataset = datasets.CIFAR10(
+                root="./data",
+                train=False,
+                download=True,
+                transform=transform
+            )
+        elif self.dataset_name == "cifar100":
+            test_dataset = datasets.CIFAR100(
+                root="./data",
+                train=False,
+                download=True,
+                transform=transform
+            )
+        elif self.dataset_name == "fashionmnist":
+            test_dataset = datasets.FashionMNIST(
+                root="./data",
+                train=False,
+                download=True,
+                transform=transform
+            )
+        else:
+            raise ValueError(f"Unsupported dataset_name: {dataset_name}")
 
         self.test_loader = DataLoader(
             test_dataset,

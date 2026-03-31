@@ -23,7 +23,7 @@ REPLAY_BUFFER_CAPACITY = 8000
 
 NUM_CLIENTS = NUM_USERS
 ROUNDS = 20
-DATASET = "cifar10"
+DATASET = "cifar100"
 IID = False
 ALPHA = 0.5
 DQN_BATCH_SIZE = BATCH_SIZE
@@ -93,7 +93,8 @@ global_model = get_model(DATASET)
 
 server = FederatedServer(
     num_clients=NUM_CLIENTS,
-    device=DEVICE
+    device=DEVICE,
+    dataset_name=DATASET
 )
 
 server.global_model = global_model.to(DEVICE)
