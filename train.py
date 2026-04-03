@@ -1,6 +1,8 @@
 import torch
 import numpy as np
+import time
 from sklearn.decomposition import PCA
+from tqdm.auto import tqdm
 
 from server import FederatedServer
 from client import Client, ClientManager
@@ -159,9 +161,13 @@ print(
     f"(using {REPLAY_BUFFER_CAPACITY})"
 )
 
-for round_idx in range(1, ROUNDS + 1):
+round_bar = tqdm(range(1, ROUNDS + 1), desc="Training Rounds", unit="round")
+avg_round_sec = None
 
-    print(f"\n========== ROUND {round_idx} ==========")
+for round_idx in round_bar:
+    round_start = time.perf_counter()
+
+    tqdm.write(f"\n========== ROUND {round_idx} ==========")
 
     # ===== Step 1: Broadcast global model =====
     global_weights = server.broadcast_model()
@@ -180,6 +186,8 @@ for round_idx in range(1, ROUNDS + 1):
     )
     updates = updates_pack["updates"]
     selected_ids = updates_pack["selected_ids"]
+    trained_clients = len(selected_ids)
+    selected_samples = int(sum(u["data_size"] for u in updates))
 
     # ===== Step 5: Aggregate + evaluate + feedback =====
     result = server.training_round(updates_pack)
@@ -188,7 +196,6 @@ for round_idx in range(1, ROUNDS + 1):
     global_loss = result["loss"]
     feedback = result["dqn_feedback"]
 
-    print(f"Accuracy: {global_acc:.4f} | Loss: {global_loss:.4f}")
 
     # =========================
     # BUILD NEXT STATE (S_{t+1})
@@ -209,6 +216,8 @@ for round_idx in range(1, ROUNDS + 1):
         data_sizes.append(float(u["data_size"]))
         malicious_scores.append(float(u["malicious_score"]))
         client_ids.append(int(u["client_id"]))
+
+    tqdm.write(f"Selected client sizes: {data_sizes}")
 
     weights_list = reduce_updates_with_pca(full_delta_list, PCA_COMPONENTS)
 
@@ -239,7 +248,6 @@ for round_idx in range(1, ROUNDS + 1):
         feedback["malicious_scores"]
     )
 
-    print(f"Reward: {reward:.4f}")
 
     # =========================
     # DQN UPDATE
@@ -255,16 +263,56 @@ for round_idx in range(1, ROUNDS + 1):
     loss = dqn.train(batch_size=DQN_BATCH_SIZE)
 
     replay_size = len(dqn.memory)
+    round_sec = time.perf_counter() - round_start
+
+    if avg_round_sec is None:
+        avg_round_sec = round_sec
+    else:
+        avg_round_sec = 0.9 * avg_round_sec + 0.1 * round_sec
+
+    eta_sec = max(0.0, (ROUNDS - round_idx) * avg_round_sec)
 
     if loss is not None:
-        print(
+        tqdm.write(
             f"DQN Loss: {loss:.6f} | Epsilon: {dqn.epsilon:.4f} "
             f"| Replay: {replay_size}"
         )
+        tqdm.write(
+            f"Round {round_idx:02d} | time={round_sec:.2f}s | "
+            f"clients={trained_clients} | samples={selected_samples} | "
+            f"acc={global_acc:.4f} | loss={global_loss:.4f} | reward={reward:.4f}"
+        )
+        round_bar.set_postfix(
+            cli=f"{trained_clients}",
+            smp=f"{selected_samples}",
+            acc=f"{global_acc:.4f}",
+            gl=f"{global_loss:.4f}",
+            rw=f"{reward:.4f}",
+            dqn=f"{loss:.4f}",
+            eps=f"{dqn.epsilon:.4f}",
+            rsec=f"{round_sec:.2f}s",
+            eta=f"{eta_sec/60:.1f}m"
+        )
     else:
-        print(
+        tqdm.write(
             f"DQN Loss: warming up replay buffer ({replay_size}/{DQN_BATCH_SIZE}) "
             f"| Epsilon: {dqn.epsilon:.4f}"
+        )
+        tqdm.write(
+            f"Round {round_idx:02d} | time={round_sec:.2f}s | "
+            f"clients={trained_clients} | samples={selected_samples} | "
+            f"acc={global_acc:.4f} | loss={global_loss:.4f} | reward={reward:.4f}"
+        )
+        round_bar.set_postfix(
+            cli=f"{trained_clients}",
+            smp=f"{selected_samples}",
+            acc=f"{global_acc:.4f}",
+            gl=f"{global_loss:.4f}",
+            rw=f"{reward:.4f}",
+            dqn="warmup",
+            eps=f"{dqn.epsilon:.4f}",
+            rsec=f"{round_sec:.2f}s",
+            eta=f"{eta_sec/60:.1f}m"
         )
 
     prev_acc = global_acc
