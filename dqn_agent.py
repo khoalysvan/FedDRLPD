@@ -232,12 +232,17 @@ class DQNAgent:
                        lam=0.3):
 
         # ===== Utility =====
+        eps = 1e-8
         if len(local_weights) == 0 or len(global_weights) == 0:
             distance = 0.0
         else:
             distance = 0.0
+            pn = max(1, len(local_weights[0]))
             for lw, gw in zip(local_weights, global_weights):
-                distance += float(np.linalg.norm(lw - gw))
+                lw = np.asarray(lw, dtype=np.float32)
+                gw = np.asarray(gw, dtype=np.float32)
+                diff = (lw - gw) / (gw + eps)
+                distance += float(np.sum(np.abs(diff)) / pn)
 
             distance /= max(1, len(local_weights))
 
@@ -249,7 +254,17 @@ class DQNAgent:
         if len(malicious_scores) == 0:
             penalty = 0.0
         else:
-            penalty = float(np.mean([1 - np.exp(-abs(m)) for m in malicious_scores]))
+            m = np.abs(np.asarray(malicious_scores, dtype=np.float32))
+            m_min = float(np.min(m))
+            m_max = float(np.max(m))
+
+            # Paper score is bounded; normalize raw detector outputs to [0, 1].
+            if m_max - m_min > eps:
+                m = (m - m_min) / (m_max - m_min + eps)
+            else:
+                m = np.zeros_like(m)
+
+            penalty = float(np.mean(1.0 - np.exp(-m)))
 
         reward = alpha * prev_reward + beta * utility - lam * penalty
 

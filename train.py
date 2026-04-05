@@ -151,6 +151,11 @@ prev_acc = 0
 prev_reward = 0
 current_state = np.zeros(state_dim, dtype=np.float32)
 
+# ===== INIT GLOBAL STATE =====
+all_weights = [np.zeros(PCA_COMPONENTS, dtype=np.float32) for _ in range(NUM_CLIENTS)]
+all_data_sizes = [0.0] * NUM_CLIENTS
+all_malicious_scores = [0.0] * NUM_CLIENTS
+
 print("=== Runtime Config ===")
 print(f"NUM_USERS: {NUM_USERS}")
 print(f"BATCH_SIZE: {BATCH_SIZE}")
@@ -221,28 +226,33 @@ for round_idx in round_bar:
 
     weights_list = reduce_updates_with_pca(full_delta_list, PCA_COMPONENTS)
 
+    for i, cid in enumerate(client_ids):
+        all_weights[cid] = weights_list[i]
+        all_data_sizes[cid] = data_sizes[i]
+        all_malicious_scores[cid] = malicious_scores[i]
+
     next_state = dqn.build_state(
-        weights_list,
-        data_sizes,
-        malicious_scores,
+        all_weights,
+        all_data_sizes,
+        all_malicious_scores,
         global_acc,
-        client_ids=client_ids
+        client_ids=list(range(NUM_CLIENTS))
     )
 
     # =========================
     # REWARD
     # =========================
 
-    if len(weights_list) > 0:
-        global_ref = np.mean(weights_list, axis=0).astype(np.float32)
-        global_refs = [global_ref for _ in range(len(weights_list))]
+    if len(full_delta_list) > 0:
+        global_full_ref = np.mean(full_delta_list, axis=0).astype(np.float32)
+        global_full_refs = [global_full_ref for _ in range(len(full_delta_list))]
     else:
-        global_refs = []
+        global_full_refs = []
 
     reward = dqn.compute_reward(
         prev_reward,
-        weights_list,
-        global_refs,
+        full_delta_list,
+        global_full_refs,
         feedback["round_accuracy"],
         feedback["prev_accuracy"],
         feedback["malicious_scores"]
