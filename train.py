@@ -16,16 +16,16 @@ from malicious_score import flatten_weights
 # CONFIG
 # =========================
 
-NUM_USERS = 50
+NUM_USERS = 20
 BATCH_SIZE = 16
-LOCAL_EPOCH = 5
-PCA_COMPONENTS = 20
+LOCAL_EPOCH = 10
+PCA_COMPONENTS = 20  
 REPLAY_BUFFER_RANGE = (5000, 10000)
 REPLAY_BUFFER_CAPACITY = 8000
 
 NUM_CLIENTS = NUM_USERS
 ROUNDS = 20
-DATASET = "cifar100"
+DATASET = "cifar10"
 IID = False
 ALPHA = 0.5
 DQN_BATCH_SIZE = BATCH_SIZE
@@ -233,9 +233,9 @@ for round_idx in round_bar:
     # REWARD
     # =========================
 
-    # dùng vector zero làm mốc global cho local_delta
     if len(weights_list) > 0:
-        global_refs = [np.zeros(PCA_COMPONENTS, dtype=np.float32) for _ in range(len(weights_list))]
+        global_ref = np.mean(weights_list, axis=0).astype(np.float32)
+        global_refs = [global_ref for _ in range(len(weights_list))]
     else:
         global_refs = []
 

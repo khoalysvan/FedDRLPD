@@ -241,9 +241,8 @@ class DQNAgent:
 
             distance /= max(1, len(local_weights))
 
-        acc_delta = float(global_acc - prev_acc)
         if global_acc > prev_acc:
-            utility = float(acc_delta + np.exp(-distance))
+            utility = float(global_acc + np.exp(-distance))
         else:
             utility = float(1.0 - np.exp(-distance))
 
